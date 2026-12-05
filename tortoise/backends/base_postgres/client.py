@@ -54,6 +54,7 @@ class BasePostgresClient(BaseDBAsyncClient, abc.ABC):
     loop: AbstractEventLoop | None = None
     _pool: Any | None = None
     _connection: Any | None = None
+    _pooled: bool = True
 
     def __init__(
         self,
@@ -88,6 +89,9 @@ class BasePostgresClient(BaseDBAsyncClient, abc.ABC):
         self.connection_class = self.extra.pop("connection_class", self.connection_class)
         self.pool_minsize = int(self.extra.pop("minsize", 1))
         self.pool_maxsize = int(self.extra.pop("maxsize", 5))
+        # Upper bound for waiting on an exhausted pool. ``None`` keeps the
+        # driver's default (block until a connection is returned).
+        self.acquire_timeout = self.extra.pop("acquire_timeout", None)
 
         self._template: dict = {}
         self._pool = None

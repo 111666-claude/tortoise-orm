@@ -66,6 +66,7 @@ class MySQLClient(BaseDBAsyncClient):
     query_class = MySQLQuery
     executor_class = MySQLExecutor
     schema_generator = MySQLSchemaGenerator
+    _pooled: bool = True
     capabilities = Capabilities(
         "mysql",
         requires_limit=True,
@@ -102,6 +103,9 @@ class MySQLClient(BaseDBAsyncClient):
         self.charset = self.extra.pop("charset", "utf8mb4")
         self.pool_minsize = int(self.extra.pop("minsize", 1))
         self.pool_maxsize = int(self.extra.pop("maxsize", 5))
+        # Upper bound for waiting on an exhausted pool. ``None`` keeps the
+        # driver's default (block until a connection is returned).
+        self.acquire_timeout = self.extra.pop("acquire_timeout", None)
 
         self._template: dict = {}
         self._pool: mysql.Pool | None = None
@@ -129,6 +133,7 @@ class MySQLClient(BaseDBAsyncClient):
             self._template["sql_mode"] = "''"
         try:
             self._pool = await mysql.create_pool(password=self.password, **self._template)
+            self._closed = False
 
             if isinstance(self._pool, mysql.Pool):
                 async with self.acquire_connection() as connection, connection.cursor() as cursor:
@@ -162,11 +167,15 @@ class MySQLClient(BaseDBAsyncClient):
                     await conn.ensure_closed()
 
     async def _close(self) -> None:
+        # Wait for borrowed connections to be returned before tearing the pool
+        # down; safe to call repeatedly.
+        await self.begin_shutdown()
         if self._pool:  # pragma: nobranch
-            self._pool.close()
-            await self._pool.wait_closed()
-            self.log.debug("Closed connection %s with params: %s", self._connection, self._template)
+            pool = self._pool
             self._pool = None
+            pool.close()
+            await pool.wait_closed()
+            self.log.debug("Closed connection with params: %s", self._template)
 
     async def close(self) -> None:
         await self._close()

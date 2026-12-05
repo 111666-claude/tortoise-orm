@@ -2,7 +2,15 @@ from __future__ import annotations
 
 import types
 from collections import defaultdict
-from collections.abc import AsyncIterator, Callable, Collection, Generator, Iterable, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Sequence,
+)
 from copy import copy
 from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast, overload
 
@@ -13,7 +21,7 @@ from pypika_tortoise.functions import Count as DistinctCount
 from pypika_tortoise.queries import QueryBuilder, _SetOperation
 from pypika_tortoise.terms import Case, Field, Function, Star, Term, Tuple, ValueWrapper
 
-from tortoise.backends.base.client import BaseDBAsyncClient, Capabilities
+from tortoise.backends.base.client import BaseDBAsyncClient, Capabilities, pinned_query
 from tortoise.exceptions import (
     DoesNotExist,
     FieldError,
@@ -123,6 +131,18 @@ class _ChooseDBMixin(Generic[MODEL]):
     def _choose_db_if_not_chosen(self, for_write: bool = False) -> None:
         if self._db is None:
             self._db = self._choose_db(for_write)
+
+    async def _run_pinned(self, coro: Awaitable[Any]) -> Any:
+        """Await *coro* while keeping one physical connection for this query.
+
+        Routing has already resolved ``self._db`` synchronously, so entering the
+        pin cannot fail on routing and any connection acquisition happens inside
+        the scope, where it is pinned for the whole call and released on every
+        exit path (business error, cancellation, success).
+        """
+        self._choose_db_if_not_chosen()
+        async with pinned_query(self._db):
+            return await coro
 
 
 class AwaitableQuery(_ChooseDBMixin[MODEL], Generic[MODEL]):
@@ -1175,9 +1195,10 @@ class QuerySet(AwaitableQuery[MODEL]):
         """
         self._choose_db_if_not_chosen()
         self._make_query()
-        return await self._db.executor_class(model=self.model, db=self._db).execute_explain(
-            self.query.get_sql(), output_fmt, **options
-        )
+        async with pinned_query(self._db):
+            return await self._db.executor_class(model=self.model, db=self._db).execute_explain(
+                self.query.get_sql(), output_fmt, **options
+            )
 
     def using_db(self, _db: BaseDBAsyncClient | None) -> QuerySet[MODEL]:
         """
@@ -1361,7 +1382,7 @@ class QuerySet(AwaitableQuery[MODEL]):
         if self._db is None:
             self._db = self._choose_db(self._select_for_update)  # type: ignore[unreachable]
         self._make_query()
-        return self._execute().__await__()
+        return self._run_pinned(self._execute()).__await__()
 
     async def __aiter__(self) -> AsyncIterator[MODEL]:
         for val in await self:
@@ -1476,7 +1497,7 @@ class UpdateQuery(AwaitableQuery):
     def __await__(self) -> Generator[Any, None, int]:
         self._choose_db_if_not_chosen(True)
         self._make_query()
-        return self._execute().__await__()
+        return self._run_pinned(self._execute()).__await__()
 
     async def _execute(self) -> int:
         return (await self._db.execute_query(*self.query.get_parameterized_sql()))[0]
@@ -1529,7 +1550,7 @@ class DeleteQuery(AwaitableQuery):
     def __await__(self) -> Generator[Any, None, int]:
         self._choose_db_if_not_chosen(True)
         self._make_query()
-        return self._execute().__await__()
+        return self._run_pinned(self._execute()).__await__()
 
     async def _execute(self) -> int:
         return (await self._db.execute_query(*self.query.get_parameterized_sql()))[0]
@@ -1583,7 +1604,7 @@ class ExistsQuery(AwaitableQuery):
     def __await__(self) -> Generator[Any, None, bool]:
         self._choose_db_if_not_chosen()
         self._make_query()
-        return self._execute().__await__()
+        return self._run_pinned(self._execute()).__await__()
 
     async def _execute(self) -> bool:
         if self._limit == 0:
@@ -1670,7 +1691,7 @@ class CountQuery(AwaitableQuery):
     def __await__(self) -> Generator[Any, None, int]:
         self._choose_db_if_not_chosen()
         self._make_query()
-        return self._execute().__await__()
+        return self._run_pinned(self._execute()).__await__()
 
     async def _execute(self) -> int:
         _, result = await self._db.execute_query(*self.query.get_parameterized_sql())
@@ -1922,7 +1943,7 @@ class ValuesListQuery(FieldSelectQuery, Generic[SINGLE, FLAT]):
     def __await__(self) -> Generator[Any, None, list[Any] | tuple[Any, ...]]:
         self._choose_db_if_not_chosen()
         self._make_query()
-        return self._execute().__await__()  # pylint: disable=E1101
+        return self._run_pinned(self._execute()).__await__()  # pylint: disable=E1101
 
     async def __aiter__(self: ValuesListQuery[Any, Any]) -> AsyncIterator[Any]:
         for val in await self:
@@ -2052,7 +2073,7 @@ class ValuesQuery(FieldSelectQuery, Generic[SINGLE]):
     ) -> Generator[Any, None, list[dict[str, Any]] | dict[str, Any]]:
         self._choose_db_if_not_chosen()
         self._make_query()
-        return self._execute().__await__()  # pylint: disable=E1101
+        return self._run_pinned(self._execute()).__await__()  # pylint: disable=E1101
 
     async def __aiter__(self: ValuesQuery[Any]) -> AsyncIterator[dict[str, Any]]:
         for val in await self:
@@ -2102,7 +2123,7 @@ class RawSQLQuery(AwaitableQuery):
 
     def __await__(self) -> Generator[Any, None, list[MODEL]]:
         self._choose_db_if_not_chosen()
-        return self._execute().__await__()
+        return self._run_pinned(self._execute()).__await__()
 
 
 class BulkUpdateQuery(UpdateQuery, Generic[MODEL]):
@@ -2191,7 +2212,9 @@ class BulkUpdateQuery(UpdateQuery, Generic[MODEL]):
     def __await__(self) -> Generator[Any, Any, int]:
         self._choose_db_if_not_chosen(True)
         queries = self._make_queries()
-        return self._execute_many(queries).__await__()
+        # All batches must run on the same physical connection, so pin for the
+        # whole multi-statement bulk operation rather than per statement.
+        return self._run_pinned(self._execute_many(queries)).__await__()
 
     def sql(self, params_inline=False) -> str:
         self._choose_db_if_not_chosen()
@@ -2396,8 +2419,8 @@ class BulkCreateQuery(AwaitableQuery, Generic[MODEL]):
         effective_columns_all = [
             c for c in self._executor.regular_columns_all if c not in omit_fields
         ]
-        return self._execute_many(
-            insert_sql, insert_sql_all, effective_columns, effective_columns_all
+        return self._run_pinned(
+            self._execute_many(insert_sql, insert_sql_all, effective_columns, effective_columns_all)
         ).__await__()
 
     def sql(self, params_inline=False) -> str:
@@ -2439,7 +2462,7 @@ class UnionCountQuery(AwaitableQuery):
     def __await__(self) -> Generator[Any, None, int]:
         self._choose_db_if_not_chosen()
         self._make_query()
-        return self._execute().__await__()
+        return self._run_pinned(self._execute()).__await__()
 
     async def _execute(self) -> int:
         _, result = await self._db.execute_query(self.query.get_sql())
@@ -2536,7 +2559,7 @@ class UnionQuery(_ChooseDBMixin[MODEL], Generic[MODEL]):
     def __await__(self) -> Generator[Any, None, Sequence[MODEL]]:
         self._choose_db_if_not_chosen()
         self._make_query()
-        return self._execute().__await__()
+        return self._run_pinned(self._execute()).__await__()
 
     async def __aiter__(self: UnionQuery[Any]) -> AsyncIterator[Any]:
         for val in await self:

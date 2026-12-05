@@ -80,6 +80,7 @@ class SqliteClient(BaseDBAsyncClient):
     async def create_connection(self, with_db: bool) -> None:
         if not self._connection:  # pragma: no branch
             self._connection = await aiosqlite.connect(self.filename, isolation_level=None)
+            self._closed = False
             self._connection._conn.row_factory = sqlite3.Row
             for pragma, val in self.pragmas.items():
                 cursor = await self._connection.execute(f"PRAGMA {pragma}={val}")
@@ -93,16 +94,20 @@ class SqliteClient(BaseDBAsyncClient):
             )
 
     async def close(self) -> None:
-        if self._connection:
-            await self._connection.close()
-            self.log.debug(
-                "Closed connection %s with params: filename=%s %s",
-                self._connection,
-                self.filename,
-                " ".join(f"{k}={v}" for k, v in self.pragmas.items()),
-            )
-
-            self._connection = None
+        # Idempotent: repeated close() calls (e.g. duplicate shutdown) must not
+        # raise; the single serialized connection is simply released once.
+        if self._connection is None:
+            self._closed = True
+            return
+        connection = self._connection
+        self._connection = None
+        self._closed = True
+        await connection.close()
+        self.log.debug(
+            "Closed connection with params: filename=%s %s",
+            self.filename,
+            " ".join(f"{k}={v}" for k, v in self.pragmas.items()),
+        )
 
     async def db_create(self) -> None:
         # DB's are automatically created once accessed

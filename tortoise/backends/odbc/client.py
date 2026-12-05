@@ -54,6 +54,7 @@ def translate_exceptions(func: FuncType) -> FuncType:
 
 class ODBCClient(BaseDBAsyncClient, ABC):
     executor_class = ODBCExecutor
+    _pooled: bool = True
 
     def __init__(
         self,
@@ -68,6 +69,9 @@ class ODBCClient(BaseDBAsyncClient, ABC):
         self.maxsize = self._kwargs.pop("maxsize", 10)
         self.pool_recycle = self._kwargs.pop("pool_recycle", -1)
         self.echo = self._kwargs.pop("echo", False)
+        # Upper bound for waiting on an exhausted pool. ``None`` keeps the
+        # driver's default (block until a connection is returned).
+        self.acquire_timeout = self._kwargs.pop("acquire_timeout", None)
         self.dsn: str | None = None
 
         self._template: dict = {}
@@ -91,6 +95,7 @@ class ODBCClient(BaseDBAsyncClient, ABC):
             self._pool = await asyncodbc.create_pool(
                 **self._template,
             )
+            self._closed = False
             await self._post_connect()
             self.log.debug("Created connection %s pool with params: %s", self._pool, self._template)
         except pyodbc.InterfaceError:
@@ -112,11 +117,15 @@ class ODBCClient(BaseDBAsyncClient, ABC):
         await self.close()
 
     async def close(self) -> None:
+        # Wait for borrowed connections to be returned before tearing the pool
+        # down; safe to call repeatedly.
+        await self.begin_shutdown()
         if self._pool:
-            self._pool.close()
-            await self._pool.wait_closed()
-            self.log.debug("Closed connection %s with params: %s", self._connection, self._template)
+            pool = self._pool
             self._pool = None
+            pool.close()
+            await pool.wait_closed()
+            self.log.debug("Closed connection with params: %s", self._template)
 
     def acquire_connection(self) -> ConnWrapperType:
         return PoolConnectionWrapper(self, self._pool_init_lock)

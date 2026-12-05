@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast, overload
 from pypika_tortoise.queries import QueryBuilder
 from pypika_tortoise.terms import Parameterizer
 
-from tortoise.backends.base.client import BaseDBAsyncClient
+from tortoise.backends.base.client import BaseDBAsyncClient, pinned_query
 from tortoise.connection import get_connections
 from tortoise.exceptions import ParamsError
 
@@ -98,7 +98,10 @@ async def execute_pypika(
                 f" connection_name: {list(conn_handler.db_config)}"
             )
     sql, params = query.get_parameterized_sql(_get_sql_context(db))
-    rows, rows_affected = await db.execute_query_dict_with_affected(sql, params)
+    # The client is fully resolved above; pin so this raw statement follows the
+    # same acquire/release and shutdown rules as ORM-built queries.
+    async with pinned_query(db):
+        rows, rows_affected = await db.execute_query_dict_with_affected(sql, params)
 
     if schema is not None:
         rows = _validate_rows(rows, schema)

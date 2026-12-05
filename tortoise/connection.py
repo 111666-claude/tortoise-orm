@@ -42,6 +42,8 @@ class ConnectionHandler:
     def __init__(self) -> None:
         self._db_config: DBConfigType | None = None
         self._create_db: bool = False
+        # Set once close_all() has run; makes shutdown idempotent.
+        self._closing: bool = False
         # Use ContextVar for task isolation within this handler instance.
         # This ensures transactions (which use .set()) are isolated to the task.
         self._storage_var: contextvars.ContextVar[dict[str, BaseDBAsyncClient]] = (
@@ -267,17 +269,54 @@ class ConnectionHandler:
 
         All closed connections will be removed from the storage by default.
 
+        Shutdown is idempotent: calling it more than once never raises and the
+        second call is a no-op. Each pooled connection first refuses new
+        borrows and waits for the connections it has already lent out to be
+        returned, so an in-flight query is not cut off mid-statement and no
+        pool is left unreleased.
+
         :param discard:
             If ``False``, all connection objects are closed but `retained` in the storage.
         """
         # Handle case where connections were never initialized (e.g., init failed)
         if self._db_config is None:
             return
-        tasks = [conn.close() for conn in self.all()]
-        await asyncio.gather(*tasks)
+        # Idempotent shutdown: when the previous close_all() discarded every
+        # connection, a repeat call has nothing to do.
+        if self._closing and not self._get_storage():
+            return
+        # Snapshot the aliases: close()/discard() must not race with storage
+        # changes made by concurrent tasks (including loop-switch reconnects).
+        aliases = list(self._get_storage().keys()) or list(self._db_config.keys())
+        conns: list[BaseDBAsyncClient] = []
+        for alias in aliases:
+            conn = self._get_storage().get(alias)
+            if conn is None:
+                # Lazily created config alias that was never materialized.
+                try:
+                    conn = self.get(alias)
+                except ConfigurationError:
+                    continue
+            conns.append(conn)
+        if not conns:
+            return
+        tasks = [conn.close() for conn in conns]
+        # gather() with return_exceptions so one failing backend cannot strand
+        # the others (or prevent the storage from being discarded).
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for conn, result in zip(conns, results, strict=False):
+            if isinstance(result, BaseException):
+                warnings.warn(
+                    f"Error while closing connection '{conn.connection_name}': {result!r}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         if discard:
-            for alias in self.db_config:
+            for alias in aliases:
                 self.discard(alias)
+            # Only mark fully done when storage was discarded; with
+            # discard=False the clients remain usable and may be closed again.
+            self._closing = True
 
 
 class _ConnectionsProxy:

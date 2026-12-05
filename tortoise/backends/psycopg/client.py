@@ -20,6 +20,7 @@ import tortoise.backends.base_postgres.client as postgres_client
 from tortoise.backends.psycopg import executor
 from tortoise.backends.psycopg.schema_generator import PsycopgSchemaGenerator
 from tortoise.exceptions import (
+    ConnectionTimeoutError,
     DBConnectionError,
     IntegrityError,
     OperationalError,
@@ -139,6 +140,7 @@ class PsycopgClient(postgres_client.BasePostgresClient):
 
         try:
             self._pool = await self.create_pool(**self._template)
+            self._closed = False
             # Immediately test the connection because the test suite expects it to check if the
             # connection is valid.
             await self._pool.open(wait=True, timeout=extra["timeout"])
@@ -153,6 +155,15 @@ class PsycopgClient(postgres_client.BasePostgresClient):
         pool = AsyncConnectionPool(open=False, **kwargs)
         await pool.open()
         return pool
+
+    async def _acquire_pool_connection(self) -> Any:
+        try:
+            return await super()._acquire_pool_connection()
+        except psycopg_pool.PoolTimeout as exc:
+            # The pool's own timeout (default 30s) when every connection is busy.
+            raise ConnectionTimeoutError(
+                f"Could not acquire a connection from pool '{self.connection_name}': {exc}"
+            ) from exc
 
     async def db_delete(self) -> None:
         try:
@@ -207,11 +218,14 @@ class PsycopgClient(postgres_client.BasePostgresClient):
             self._pool = await self.create_pool(**self._template)
 
     async def _close(self) -> None:
+        # Wait for borrowed connections to be returned before tearing the pool
+        # down; safe to call repeatedly.
+        await self.begin_shutdown()
         if self._pool:  # pragma: nobranch
             pool = self._pool
             self._pool = None
             await pool.close(10)
-            self.log.debug("Closed connection pool %s with params: %s", self._pool, self._template)
+            self.log.debug("Closed connection pool with params: %s", self._template)
 
     async def _translate_exceptions(self, func, *args, **kwargs) -> Exception:
         try:

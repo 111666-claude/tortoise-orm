@@ -21,6 +21,7 @@ from tortoise.backends.base_postgres.client import (
     translate_exceptions,
 )
 from tortoise.exceptions import (
+    ConnectionTimeoutError,
     DBConnectionError,
     IntegrityError,
     OperationalError,
@@ -60,6 +61,7 @@ class AsyncpgDBClient(BasePostgresClient):
         try:
             # asyncpg resolves a callable password itself, once per new connection
             self._pool = await self.create_pool(password=self.password, **self._template)
+            self._closed = False
             await self._post_connect()
             self.log.debug("Created connection pool %s with params: %s", self._pool, self._template)
         except asyncpg.InvalidCatalogNameError as ex:
@@ -73,18 +75,33 @@ class AsyncpgDBClient(BasePostgresClient):
     async def create_pool(self, **kwargs) -> asyncpg.Pool:
         return await asyncpg.create_pool(None, **kwargs)
 
+    async def _acquire_pool_connection(self) -> Any:
+        try:
+            return await super()._acquire_pool_connection()
+        except asyncpg.InterfaceError as exc:
+            # asyncpg's own pool timeout ("pool connection acquire timeout").
+            # The base class already maps an explicit acquire_timeout to
+            # ConnectionTimeoutError; this covers the driver-level timeout.
+            raise ConnectionTimeoutError(
+                f"Could not acquire a connection from pool '{self.connection_name}': {exc}"
+            ) from exc
+
     async def _expire_connections(self) -> None:
         if self._pool:  # pragma: nobranch
             await self._pool.expire_connections()
 
     async def _close(self) -> None:
+        # Wait for borrowed connections to be returned before tearing the pool
+        # down; safe to call repeatedly.
+        await self.begin_shutdown()
         if self._pool:  # pragma: nobranch
-            try:
-                await asyncio.wait_for(self._pool.close(), 10)
-            except asyncio.TimeoutError:  # pragma: nocoverage
-                self._pool.terminate()
+            pool = self._pool
             self._pool = None
-            self.log.debug("Closed connection pool %s with params: %s", self._pool, self._template)
+            try:
+                await asyncio.wait_for(pool.close(), 10)
+            except asyncio.TimeoutError:  # pragma: nocoverage
+                pool.terminate()
+            self.log.debug("Closed connection pool with params: %s", self._template)
 
     async def _translate_exceptions(self, func, *args, **kwargs) -> Exception:
         try:

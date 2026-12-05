@@ -114,6 +114,17 @@ class DBConnectionError(BaseORMException, ConnectionError):
     """
 
 
+class ConnectionTimeoutError(DBConnectionError, TimeoutError):
+    """
+    Raised when a pooled connection cannot be acquired within the configured timeout
+    (e.g. the pool is exhausted because every connection is still borrowed).
+
+    This is kept separate from :class:`OperationalError` so that callers can
+    distinguish "no connection available in time" from errors raised by the
+    database while executing business logic.
+    """
+
+
 class ValidationError(BaseORMException):
     """
     The ValidationError is raised when validators of field validate failed.

@@ -30,9 +30,19 @@ class ConnectionRouter:
                     return chosen_db
 
     def _db_route(self, model: type[Model], action: str) -> BaseDBAsyncClient | None:
+        # Resolve the alias first, without touching any connection pool. A
+        # misconfigured router therefore fails before a physical connection is
+        # borrowed: the caller gets the router's original exception rather than
+        # a leaked or half-acquired connection.
+        alias = self._router_func(model, action)
+        if not alias:
+            return None
         try:
-            return get_connection(self._router_func(model, action))
+            return get_connection(alias)
         except ConfigurationError:
+            # Preserve the historical contract: a router pointing at an
+            # unknown alias is ignored and the model's default connection is
+            # used instead of taking the whole query down.
             return None
 
     def db_for_read(self, model: type[Model]) -> BaseDBAsyncClient | None:

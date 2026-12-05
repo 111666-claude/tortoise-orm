@@ -27,6 +27,7 @@ Changed
 
 Fixed
 ^^^^^
+- Multi-database queries now pin one physical connection for the whole call: the connection is chosen once at query start (routing failures surface before any connection is borrowed) and every statement, retry and follow-up query reuses it, so mid-query errors or pool exhaustion can no longer split a read/write across connections. Pool exhaustion raises the new ``ConnectionTimeoutError`` (separate from business ``OperationalError``), configurable per backend via ``acquire_timeout``. Application shutdown is idempotent and waits for borrowed connections to be returned; cancelled and duplicate operations no longer leave half-updated state or unreleased pool connections. Single-database setups and existing router results are unchanged.
 - ``DecimalField`` no longer raises ``decimal.InvalidOperation`` for values with more than 28 significant digits. (#2349)
 - fix(expressions): inline subquery parameters when ``params_inline`` is enabled (#2340)
 - Use database column names in reverse foreign-key and one-to-one filters with renamed columns or one-to-one primary keys. (#2338)

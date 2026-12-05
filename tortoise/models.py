@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, TypeVar, cast
 
 from pypika_tortoise import Order, Query, Table
 
-from tortoise.backends.base.client import BaseDBAsyncClient
+from tortoise.backends.base.client import BaseDBAsyncClient, pinned_query
 from tortoise.connection import get_connection
 from tortoise.exceptions import (
     ConfigurationError,
@@ -1164,47 +1164,51 @@ class Model(metaclass=ModelMeta):
         """
         await self._set_async_default_field()
         db = using_db or self._choose_db(True)
-        executor = db.executor_class(model=self.__class__, db=db)
-        if self._partial:
-            if update_fields:
-                for field in update_fields:
-                    if not hasattr(self, self._meta.pk_attr):
-                        raise IncompleteInstanceError(
-                            f"{self.__class__.__name__} is a partial model without primary key fetchd. Partial update not available"
-                        )
-                    if not hasattr(self, field):
-                        raise IncompleteInstanceError(
-                            f"{self.__class__.__name__} is a partial model, field '{field}' is not available"
-                        )
-            else:
-                raise IncompleteInstanceError(
-                    f"{self.__class__.__name__} is a partial model, can only be saved with the relevant update_field provided"
-                )
-        await self._pre_save(db, update_fields)
-
-        if force_create:
-            await executor.execute_insert(self)
-            created = True
-        elif force_update:
-            rows = await executor.execute_update(self, update_fields)
-            if rows == 0:
-                raise IntegrityError(f"Can't update object that doesn't exist. PK: {self.pk}")
-            created = False
-        else:
-            if self._saved_in_db or update_fields:
-                if self.pk is None:
-                    await executor.execute_insert(self)
-                    created = True
+        # Resolve the client (and therefore the router) before borrowing; keep
+        # the same physical connection for the whole save, including signals
+        # and any follow-up statements, so a failure leaves no half update.
+        async with pinned_query(db):
+            executor = db.executor_class(model=self.__class__, db=db)
+            if self._partial:
+                if update_fields:
+                    for field in update_fields:
+                        if not hasattr(self, self._meta.pk_attr):
+                            raise IncompleteInstanceError(
+                                f"{self.__class__.__name__} is a partial model without primary key fetchd. Partial update not available"
+                            )
+                        if not hasattr(self, field):
+                            raise IncompleteInstanceError(
+                                f"{self.__class__.__name__} is a partial model, field '{field}' is not available"
+                            )
                 else:
-                    await executor.execute_update(self, update_fields)
-                    created = False
-            else:
-                # TODO: Do a merge/upsert operation here instead. Let the executor determine an optimal strategy for each DB engine.
+                    raise IncompleteInstanceError(
+                        f"{self.__class__.__name__} is a partial model, can only be saved with the relevant update_field provided"
+                    )
+            await self._pre_save(db, update_fields)
+
+            if force_create:
                 await executor.execute_insert(self)
                 created = True
+            elif force_update:
+                rows = await executor.execute_update(self, update_fields)
+                if rows == 0:
+                    raise IntegrityError(f"Can't update object that doesn't exist. PK: {self.pk}")
+                created = False
+            else:
+                if self._saved_in_db or update_fields:
+                    if self.pk is None:
+                        await executor.execute_insert(self)
+                        created = True
+                    else:
+                        await executor.execute_update(self, update_fields)
+                        created = False
+                else:
+                    # TODO: Do a merge/upsert operation here instead. Let the executor determine an optimal strategy for each DB engine.
+                    await executor.execute_insert(self)
+                    created = True
 
-        self._saved_in_db = True
-        await self._post_save(db, created, update_fields)
+            self._saved_in_db = True
+            await self._post_save(db, created, update_fields)
 
     async def delete(self, using_db: BaseDBAsyncClient | None = None) -> None:
         """
@@ -1217,9 +1221,10 @@ class Model(metaclass=ModelMeta):
         db = using_db or self._choose_db(True)
         if not self._saved_in_db:
             raise OperationalError("Can't delete unpersisted record")
-        await self._pre_delete(db)
-        await db.executor_class(model=self.__class__, db=db).execute_delete(self)
-        await self._post_delete(db)
+        async with pinned_query(db):
+            await self._pre_delete(db)
+            await db.executor_class(model=self.__class__, db=db).execute_delete(self)
+            await self._post_delete(db)
 
     async def fetch_related(self, *args: Any, using_db: BaseDBAsyncClient | None = None) -> None:
         """
@@ -1233,7 +1238,8 @@ class Model(metaclass=ModelMeta):
         :param using_db: Specific DB connection to use instead of default bound
         """
         db = using_db or self._choose_db()
-        await db.executor_class(model=self.__class__, db=db).fetch_for_list([self], *args)
+        async with pinned_query(db):
+            await db.executor_class(model=self.__class__, db=db).fetch_for_list([self], *args)
 
     async def refresh_from_db(
         self,
@@ -1260,7 +1266,8 @@ class Model(metaclass=ModelMeta):
         qs = QuerySet(self.__class__).using_db(db)
         if fields:
             qs = qs.only(*fields)
-        obj = await qs.get(pk=self.pk)
+        async with pinned_query(db):
+            obj = await qs.get(pk=self.pk)
 
         for field in fields or self._meta.fields_db_projection:
             setattr(self, field, getattr(obj, field, None))
@@ -1665,7 +1672,8 @@ class Model(metaclass=ModelMeta):
         :param using_db: DO NOT USE
         """
         db = using_db or cls._choose_db()
-        await db.executor_class(model=cls, db=db).fetch_for_list(instance_list, *args)
+        async with pinned_query(db):
+            await db.executor_class(model=cls, db=db).fetch_for_list(instance_list, *args)
 
     @classmethod
     def _check(cls) -> None:
