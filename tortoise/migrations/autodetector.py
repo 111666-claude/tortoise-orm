@@ -10,11 +10,12 @@ from tortoise.fields.relational import (
     ManyToManyFieldInstance,
     OneToOneFieldInstance,
 )
+from tortoise.migrations.dialect import DialectProfile, profile_for_connection, resolve_profile
 from tortoise.migrations.graph import MigrationKey
 from tortoise.migrations.loader import MigrationLoader
 from tortoise.migrations.migration import Migration
+from tortoise.migrations.planner import MigrationPlanner
 from tortoise.migrations.recorder import MigrationRecorder
-from tortoise.migrations.schema_generator.operation_generator import OperationGenerator
 from tortoise.migrations.schema_generator.state import ModelState, State
 from tortoise.migrations.schema_generator.state_apps import StateApps
 from tortoise.migrations.writer import MigrationWriter, migrations_module_path
@@ -41,11 +42,36 @@ class MigrationAutodetector:
         apps_config: dict[str, dict],
         *,
         now: Callable[[], dt.datetime] | None = None,
+        dialect: str | DialectProfile | object | None = None,
+        validate_capabilities: bool = True,
     ) -> None:
         self.apps = apps
         self.apps_config = apps_config
         self._now = now or dt.datetime.now
+        # Explicit dialect/profile overrides best-effort connection resolution.
+        self._dialect_override = dialect
+        self.validate_capabilities = validate_capabilities
         self.loader = MigrationLoader(apps_config, _NoopRecorder(), load=False)
+
+    def _resolve_profile(self, app_label: str) -> DialectProfile:
+        """Resolve the target dialect for an app.
+
+        An explicit constructor argument wins; otherwise the live Tortoise
+        connection for the app's ``default_connection`` is inspected without
+        opening it.  When no context/connection is available (unit tests), the
+        generic profile is used so only dialect-independent blockers (notably
+        automatic field-type changes and table cycles) are enforced.
+        """
+        if self._dialect_override is not None:
+            return resolve_profile(self._dialect_override)
+        connection_name = self.apps_config.get(app_label, {}).get("default_connection", "default")
+        try:
+            from tortoise.connection import get_connection
+
+            connection = get_connection(connection_name)
+        except Exception:  # no active Tortoise context in standalone use
+            return resolve_profile(None)
+        return profile_for_connection(connection)
 
     async def changes(self) -> list[MigrationWriter]:
         await self.loader.build_graph()
@@ -56,7 +82,22 @@ class MigrationAutodetector:
             migrations_module = config.get("migrations")
             if not migrations_module:
                 continue
-            operations = OperationGenerator(old_state, new_state).generate(app_labels=[app_label])
+            # Build the complete ordered diff first and validate it against the
+            # target dialect (plus cycle detection). This raises an aggregated
+            # MigrationPlanError before any MigrationWriter/file is produced,
+            # so an unsupported combination never becomes an unexecutable
+            # migration or mutates the projected state.
+            profile = self._resolve_profile(app_label)
+            planner = MigrationPlanner(
+                old_state,
+                new_state,
+                dialect=profile,
+                app_labels=[app_label],
+            )
+            plan = planner.build()
+            if self.validate_capabilities:
+                plan.raise_if_invalid()
+            operations = plan.operations
             if not operations:
                 continue
             dependencies = self._dependencies_for_app(app_label, new_state)

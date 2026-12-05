@@ -1,5 +1,11 @@
 """Vendored migrations package (experimental)."""
 
+from tortoise.migrations.exceptions import (
+    CircularTableDependencyError,
+    MigrationCancelledError,
+    MigrationPlanError,
+    MigrationPlanValidationError,
+)
 from tortoise.migrations.migration import Migration
 from tortoise.migrations.operations import (
     AddField,
@@ -17,21 +23,63 @@ from tortoise.migrations.operations import (
     SQLOperation,
     TortoiseOperation,
 )
+from tortoise.migrations.planner import (
+    CapabilityIssue,
+    MigrationPlan,
+    MigrationPlanBuilder,
+    MigrationPlanner,
+    TableCycle,
+    TableRelation,
+    build_migration_plan,
+    detect_table_cycles,
+    find_table_cycles,
+    plan_migration_operations,
+)
+from tortoise.migrations.runner import (
+    MigrationJob,
+    MigrationRunner,
+    MigrationRunResult,
+    MigrationRunStatus,
+    RunStatus,
+    TerminalRecordStore,
+    TerminalRunRecord,
+)
 
 __all__ = [
     "AddField",
     "AlterField",
     "AlterModelOptions",
+    "CapabilityIssue",
+    "CircularTableDependencyError",
     "CreateModel",
     "CreateSchema",
     "DeleteModel",
     "DropSchema",
     "Migration",
+    "MigrationCancelledError",
+    "MigrationJob",
+    "MigrationPlan",
+    "MigrationPlanBuilder",
+    "MigrationPlanError",
+    "MigrationPlanValidationError",
+    "MigrationPlanner",
+    "MigrationRunResult",
+    "MigrationRunStatus",
+    "MigrationRunner",
     "Operation",
     "RemoveField",
     "RenameField",
     "RenameModel",
     "RunPython",
+    "RunStatus",
     "SQLOperation",
+    "TableCycle",
+    "TableRelation",
+    "TerminalRecordStore",
+    "TerminalRunRecord",
     "TortoiseOperation",
+    "build_migration_plan",
+    "detect_table_cycles",
+    "find_table_cycles",
+    "plan_migration_operations",
 ]

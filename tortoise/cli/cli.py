@@ -37,6 +37,7 @@ from tortoise.context import TortoiseContext
 from tortoise.migrations.api import migrate as migrate_api
 from tortoise.migrations.api import sqlmigrate as sqlmigrate_api
 from tortoise.migrations.autodetector import MigrationAutodetector
+from tortoise.migrations.exceptions import MigrationPlanError
 from tortoise.migrations.executor import PlanStep
 from tortoise.migrations.graph import MigrationKey
 from tortoise.migrations.loader import MigrationLoader
@@ -854,6 +855,12 @@ async def run_cli_async(argv: list[str] | None = None) -> int:
     except utils.CLIUsageError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    except MigrationPlanError as exc:
+        # Complete-diff validation failures (unsupported dialect operations or
+        # circular table dependencies) are reported as a clean, stable CLI
+        # error rather than a traceback; no migration files were written.
+        print(str(exc), file=sys.stderr)
+        return 1
     except utils.CLIError as exc:
         print(str(exc), file=sys.stderr)
         return 1

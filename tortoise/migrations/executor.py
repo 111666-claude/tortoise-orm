@@ -5,9 +5,12 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from tortoise.backends.base.client import BaseDBAsyncClient
+from tortoise.migrations.dialect import profile_for_connection
+from tortoise.migrations.exceptions import MigrationCancelledError, MigrationPlanValidationError
 from tortoise.migrations.graph import MigrationGraph, MigrationKey
 from tortoise.migrations.loader import MigrationLoader
 from tortoise.migrations.migration import Migration
+from tortoise.migrations.planner import validate_operations
 from tortoise.migrations.recorder import MigrationRecorder
 from tortoise.migrations.schema_editor import (
     AsyncpgSchemaEditor,
@@ -59,6 +62,7 @@ class MigrationExecutor:
         dry_run: bool = False,
         direction: str = "both",
         progress: Callable[[str, str, str], object] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> None:
         self._logger.debug("Building migration graph")
         await self.loader.build_graph()
@@ -82,6 +86,9 @@ class MigrationExecutor:
 
         state_cache: State | None = None
         for step in plan:
+            if cancel_check is not None and cancel_check():
+                key = MigrationKey(app_label=step.migration.app_label, name=step.migration.name)
+                raise MigrationCancelledError(f"Migration run cancelled before step {key}")
             key = MigrationKey(app_label=step.migration.app_label, name=step.migration.name)
             if step.backward:
                 if state_cache_by_key is not None:
@@ -131,6 +138,74 @@ class MigrationExecutor:
         await self.loader.build_graph()
         applied = set(await self.recorder.applied_migrations())
         return self._migration_plan(targets, applied, self.loader.graph)
+
+    async def preflight_plan(self, plan: list[PlanStep]) -> None:
+        """Validate every operation in ``plan`` against this connection's dialect.
+
+        This is a read-only, best-effort projection: it replays migration
+        ``state_forward`` on throwaway :class:`State` copies (never touching the
+        database) so that ``AlterField`` type changes can be compared against the
+        pre-migration field definition.  All incompatibilities across the whole
+        plan are collected and raised as a single
+        :class:`MigrationPlanValidationError`.
+
+        Call this *before* :meth:`migrate` to guarantee a failed plan performs
+        no schema or recorder writes.
+        """
+        profile = profile_for_connection(self.connection)
+        issues: list = []
+
+        applied = set(await self.recorder.applied_migrations())
+        check_state = await self._project_state(applied)
+
+        for step in plan:
+            migration = step.migration
+            if step.backward:
+                # Reverse operations undo previously validated forward
+                # migrations; run the static dialect gates only.
+                issues.extend(validate_operations(migration.operations, profile))
+                continue
+            issues.extend(
+                validate_operations(
+                    migration.operations,
+                    profile,
+                    old_state=check_state,
+                )
+            )
+            # Advance the throwaway projection exactly like a dry-run apply so
+            # the next step sees the correct pre-migration state.
+            await migration.apply(check_state, dry_run=True, schema_editor=None)
+
+        if issues:
+            raise MigrationPlanValidationError(issues)
+
+    async def run_preflight_then_migrate(
+        self,
+        targets: Iterable[MigrationTarget] | None = None,
+        *,
+        fake: bool = False,
+        dry_run: bool = False,
+        direction: str = "both",
+        progress: Callable[[str, str, str], object] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[PlanStep]:
+        """Build the plan, validate it atomically, then execute it.
+
+        Returns the ordered :class:`PlanStep` list that was executed.  Any
+        dialect/cycle problem raises before :meth:`migrate` creates the
+        recorder table or issues DDL.
+        """
+        plan = await self.plan(targets)
+        await self.preflight_plan(plan)
+        await self.migrate(
+            targets,
+            fake=fake,
+            dry_run=dry_run,
+            direction=direction,
+            progress=progress,
+            cancel_check=cancel_check,
+        )
+        return plan
 
     @staticmethod
     def _emit(
