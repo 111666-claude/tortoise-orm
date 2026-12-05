@@ -33,6 +33,13 @@ When using ``asyncio.gather`` or similar ways to spin up concurrent tasks in a t
 avoid having nested transaction blocks in the concurrent tasks. Transactions are stateful and nested
 blocks are expected to run sequentially, not concurrently.
 
+Every nested block now owns an explicit savepoint boundary, so arbitrarily deep nesting keeps the
+outer transaction usable even after an inner block rolls back. If a task running a transaction is
+cancelled, the rollback (or commit) of that transaction is awaited to completion before the
+connection is released, so a cancelled transaction never leaves an open transaction or
+half-updated rows behind. Post-write signals (see :doc:`signals`) are only published once the
+outermost transaction has committed.
+
 
 .. automodule:: tortoise.transactions
     :members:

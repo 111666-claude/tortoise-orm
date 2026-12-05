@@ -244,14 +244,18 @@ class TransactionWrapper(MySQLClient, TransactionalDBClient):
         self.connection_name = connection.connection_name
         self._connection: mysql.Connection = connection._connection
         self._lock = asyncio.Lock()
-        self._savepoint: str | None = None
         self.log = connection.log
         self._finalized: bool = False
         self.fetch_inserted = connection.fetch_inserted
         self._parent = connection
+        # A stack of savepoint names owned by the outermost wrapper. Every
+        # nested transaction level gets its own explicit savepoint.
+        self._savepoints: list[str] = []
 
     def _in_transaction(self) -> TransactionContext:
-        return NestedTransactionContext(TransactionWrapper(self))
+        # Nested blocks operate on the same wrapper via savepoints instead of
+        # creating a parallel wrapper with isolated state.
+        return NestedTransactionContext(self._root_client())
 
     def acquire_connection(self) -> ConnectionWrapper[mysql.Connection]:
         return ConnectionWrapper(self._lock, self)
@@ -268,47 +272,56 @@ class TransactionWrapper(MySQLClient, TransactionalDBClient):
         await self._connection.begin()
         self._finalized = False
 
-    async def commit(self) -> None:
+    async def _commit(self) -> None:
         if self._finalized:
             raise TransactionManagementError("Transaction already finalised")
         await self._connection.commit()
         self._finalized = True
+        self._savepoints.clear()
+
+    async def commit(self) -> None:
+        await self._commit_with_events()
 
     @translate_exceptions
     async def savepoint(self) -> None:
-        self._savepoint = _gen_savepoint_name()
-        await self._connection._execute_command(COMMAND.COM_QUERY, f"SAVEPOINT {self._savepoint}")
+        if self._finalized:
+            raise TransactionManagementError("Transaction already finalised")
+        savepoint = _gen_savepoint_name()
+        await self._connection._execute_command(COMMAND.COM_QUERY, f"SAVEPOINT {savepoint}")
         await self._connection._read_ok_packet()
+        self._savepoints.append(savepoint)
 
-    async def rollback(self) -> None:
+    async def _rollback(self) -> None:
         if self._finalized:
             raise TransactionManagementError("Transaction already finalised")
         await self._connection.rollback()
         self._finalized = True
+        self._savepoints.clear()
+
+    async def rollback(self) -> None:
+        await self._rollback_with_events()
 
     async def savepoint_rollback(self) -> None:
         if self._finalized:
             raise TransactionManagementError("Transaction already finalised")
-        if self._savepoint is None:
+        if not self._savepoints:
             raise TransactionManagementError("No savepoint to rollback to")
+        savepoint = self._savepoints.pop()
         await self._connection._execute_command(
-            COMMAND.COM_QUERY, f"ROLLBACK TO SAVEPOINT {self._savepoint}"
+            COMMAND.COM_QUERY, f"ROLLBACK TO SAVEPOINT {savepoint}"
         )
         await self._connection._read_ok_packet()
-        self._savepoint = None
-        self._finalized = True
+        await self._connection._execute_command(COMMAND.COM_QUERY, f"RELEASE SAVEPOINT {savepoint}")
+        await self._connection._read_ok_packet()
 
     async def release_savepoint(self) -> None:
         if self._finalized:
             raise TransactionManagementError("Transaction already finalised")
-        if self._savepoint is None:
+        if not self._savepoints:
             raise TransactionManagementError("No savepoint to release")
-        await self._connection._execute_command(
-            COMMAND.COM_QUERY, f"RELEASE SAVEPOINT {self._savepoint}"
-        )
+        savepoint = self._savepoints.pop()
+        await self._connection._execute_command(COMMAND.COM_QUERY, f"RELEASE SAVEPOINT {savepoint}")
         await self._connection._read_ok_packet()
-        self._savepoint = None
-        self._finalized = True
 
 
 def _gen_savepoint_name(_c=count()) -> str:

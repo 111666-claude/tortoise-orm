@@ -1119,11 +1119,44 @@ class Model(metaclass=ModelMeta):
         listeners = [listener(self.__class__, self, *listener_args) for listener in cls_listeners]
         await asyncio.gather(*listeners)
 
+    def _listeners_for(self, signal: Signals) -> list[Callable]:
+        return list(self._listeners.get(signal, {}).get(self.__class__, []))
+
+    async def _dispatch_post_write(
+        self,
+        signal: Signals,
+        db: BaseDBAsyncClient | None,
+        listener_args: tuple[Any, ...],
+    ) -> None:
+        """
+        Publish a post-write signal.
+
+        Inside a transaction the signal is deferred until the outermost
+        transaction commits: a listener must never observe a row whose write
+        is later rolled back. On rollback the queued event is discarded
+        together with the savepoint/transaction it belongs to.
+        """
+        from tortoise.backends.base.client import DeferredSignal, TransactionalDBClient
+
+        listeners = self._listeners_for(signal)
+        if not listeners:
+            return
+        if isinstance(db, TransactionalDBClient):
+            db.queue_post_write_event(
+                DeferredSignal(
+                    signal=signal, instance=self, args=listener_args, listeners=listeners
+                )
+            )
+        else:
+            await asyncio.gather(
+                *(listener(self.__class__, self, *listener_args) for listener in listeners)
+            )
+
     async def _pre_delete(self, using_db: BaseDBAsyncClient | None = None) -> None:
         await self._wait_for_listeners(Signals.pre_delete, using_db)
 
     async def _post_delete(self, using_db: BaseDBAsyncClient | None = None) -> None:
-        await self._wait_for_listeners(Signals.post_delete, using_db)
+        await self._dispatch_post_write(Signals.post_delete, using_db, (using_db,))
 
     async def _pre_save(
         self,
@@ -1138,7 +1171,9 @@ class Model(metaclass=ModelMeta):
         created: bool = False,
         update_fields: Iterable[str] | None = None,
     ) -> None:
-        await self._wait_for_listeners(Signals.post_save, created, using_db, update_fields)
+        await self._dispatch_post_write(
+            Signals.post_save, using_db, (created, using_db, update_fields)
+        )
 
     async def save(
         self,

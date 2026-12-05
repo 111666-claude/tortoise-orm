@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import contextlib
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any, Generic, TypeAlias, TypeVar, cast
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar, cast
 
 from pypika_tortoise import Query
 
@@ -13,6 +15,9 @@ from tortoise.backends.base.schema_generator import BaseSchemaGenerator
 from tortoise.connection import get_connections
 from tortoise.exceptions import TransactionManagementError
 from tortoise.log import db_client_logger
+
+if TYPE_CHECKING:
+    from tortoise.signals import Signals
 
 T_conn = TypeVar("T_conn")  # Instance of client connection, such as: asyncpg.Connection()
 
@@ -284,6 +289,11 @@ class TransactionalDBClient(BaseDBAsyncClient, abc.ABC):
     """An interface of the DB client that supports transactions."""
 
     _finalized: bool = False
+    #: Queue of post-write events (and savepoint markers) owned by the root
+    #: transaction client and only published once the root transaction commits.
+    #: Lazily initialised per instance to avoid sharing a mutable class default.
+    _deferred_events: list[DeferredSignal | int] | None = None
+    _event_marker_seq: int = 0
 
     @abc.abstractmethod
     async def begin(self) -> None: ...
@@ -302,6 +312,118 @@ class TransactionalDBClient(BaseDBAsyncClient, abc.ABC):
 
     @abc.abstractmethod
     async def release_savepoint(self) -> None: ...
+
+    # ------------------------------------------------------------------
+    # Transaction boundary / deferred write-event support
+    # ------------------------------------------------------------------
+    #
+    # Post-write signals (post_save / post_delete) must only be published
+    # after the outermost transaction commits, so listeners never observe
+    # rows that are subsequently rolled back. The outermost ("root")
+    # transaction client therefore owns an event queue; every nested
+    # savepoint level only places a marker on that queue so that, when the
+    # savepoint is rolled back, all events recorded inside it (and any
+    # nested markers) can be discarded.
+
+    def _root_client(self) -> TransactionalDBClient:
+        """Return the outermost transaction client of this nesting chain."""
+        client: TransactionalDBClient = self
+        parent = getattr(client, "_parent", None)
+        while isinstance(parent, TransactionalDBClient):
+            client = parent
+            parent = getattr(client, "_parent", None)
+        return client
+
+    def _init_event_queue(self) -> None:
+        """Initialise the deferred-event state on the root transaction client."""
+        root = self._root_client()
+        if root._deferred_events is None:
+            root._deferred_events = []
+            root._event_marker_seq = 0
+
+    def queue_post_write_event(self, event: DeferredSignal) -> None:
+        """Queue a post-write signal until the root transaction commits."""
+        root = self._root_client()
+        root._init_event_queue()
+        assert root._deferred_events is not None
+        root._deferred_events.append(event)
+
+    def _push_event_marker(self) -> int:
+        """Record a savepoint boundary in the root queue. Returns the marker id."""
+        root = self._root_client()
+        root._init_event_queue()
+        root._event_marker_seq += 1
+        marker = root._event_marker_seq
+        assert root._deferred_events is not None
+        root._deferred_events.append(marker)
+        return marker
+
+    def _rollback_event_marker(self, marker: int | None) -> None:
+        """Discard every event recorded after ``marker`` (inclusive of it)."""
+        if marker is None:
+            return
+        root = self._root_client()
+        queue = root._deferred_events
+        if queue is None:
+            return
+        for index in range(len(queue) - 1, -1, -1):
+            if queue[index] == marker:
+                del queue[index:]
+                return
+
+    async def _flush_deferred_events(self) -> None:
+        """Dispatch all queued post-write signals, in registration order."""
+        root = self._root_client()
+        queued = root._deferred_events or []
+        events = [item for item in queued if isinstance(item, DeferredSignal)]
+        # The queue has served its purpose; drop it before dispatching so
+        # listeners starting new transactions get a clean state.
+        root._deferred_events = None
+        root._event_marker_seq = 0
+        for event in events:
+            await event.dispatch()
+
+    def _discard_deferred_events(self) -> None:
+        """Drop every queued post-write signal without dispatching."""
+        root = self._root_client()
+        root._deferred_events = None
+        root._event_marker_seq = 0
+
+    async def _commit_with_events(self) -> None:
+        """Commit the physical transaction and publish queued write events."""
+        await self._commit()
+        await self._flush_deferred_events()
+
+    async def _rollback_with_events(self) -> None:
+        """Rollback the physical transaction and discard queued write events."""
+        try:
+            await self._rollback()
+        finally:
+            self._discard_deferred_events()
+
+    async def _commit(self) -> None:  # pragma: no cover - overridden by backends
+        ...
+
+    async def _rollback(self) -> None:  # pragma: no cover - overridden by backends
+        ...
+
+
+@dataclass(slots=True)
+class DeferredSignal:
+    """A post-write signal held back until its transaction has committed."""
+
+    signal: Signals
+    instance: Any
+    args: tuple[Any, ...]
+    listeners: list[Callable[..., Awaitable[Any]]] = field(default_factory=list)
+
+    async def dispatch(self) -> None:
+        await asyncio.gather(
+            *(
+                listener(type(self.instance), self.instance, *self.args)
+                for listener in self.listeners
+            )
+        )
 
 
 class ConnectionWrapper(Generic[T_conn]):
@@ -367,18 +489,37 @@ class TransactionContextPooled(TransactionContext):
         # Set the context variable so the current task is always seeing a
         # TransactionWrapper connection.
         self.token = get_connections().set(self.connection_name, self.client)
+        self.client._init_event_queue()
         await self.client.begin()
         return self.client
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        try:
+        # The DB-side cleanup is shielded so a cancellation cannot leave the
+        # pooled connection with an open transaction and uncommitted state.
+        # Context restoration stays in the caller's context because ContextVar
+        # tokens cannot be reset from a copied (shielded) context.
+        async def _db_cleanup() -> None:
             if not self.client._finalized:
                 if exc_type:
                     # Can't rollback a transaction that already failed.
                     if exc_type is not TransactionManagementError:
-                        await self.client.rollback()
+                        await self.client._rollback_with_events()
+                    else:
+                        # Even failed-management transactions leave no events behind.
+                        self.client._discard_deferred_events()
                 else:
-                    await self.client.commit()
+                    await self.client._commit_with_events()
+
+        inner = asyncio.ensure_future(_db_cleanup())
+        try:
+            await asyncio.shield(inner)
+        except asyncio.CancelledError:
+            if not inner.done():
+                # Wait for the rollback/commit to actually finish before the
+                # connection is released back to the pool.
+                with contextlib.suppress(asyncio.CancelledError):
+                    await inner
+            raise
         finally:
             if self.client._parent._pool:
                 await self.client._parent._pool.release(self.client._connection)
@@ -386,24 +527,43 @@ class TransactionContextPooled(TransactionContext):
 
 
 class NestedTransactionContext(TransactionContext):
-    __slots__ = ("client", "connection_name")
+    __slots__ = ("client", "connection_name", "_marker")
 
     def __init__(self, client: TransactionalDBClient) -> None:
         self.client = client
         self.connection_name = client.connection_name
+        self._marker: int | None = None
 
     async def __aenter__(self) -> TransactionalDBClient:
         await self.client.savepoint()
+        self._marker = self.client._push_event_marker()
         return self.client
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if not self.client._finalized:
+        # Shield only the DB-side savepoint work so cancellation cannot leave
+        # the outer transaction with a dangling savepoint; event bookkeeping
+        # happens in the caller's context.
+        async def _db_cleanup() -> None:
+            if not self.client._finalized:
+                if exc_type:
+                    # Can't rollback a transaction that already failed.
+                    if exc_type is not TransactionManagementError:
+                        await self.client.savepoint_rollback()
+                else:
+                    await self.client.release_savepoint()
+
+        inner = asyncio.ensure_future(_db_cleanup())
+        try:
+            await asyncio.shield(inner)
+        except asyncio.CancelledError:
+            if not inner.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await inner
+            raise
+        finally:
             if exc_type:
-                # Can't rollback a transaction that already failed.
-                if exc_type is not TransactionManagementError:
-                    await self.client.savepoint_rollback()
-            else:
-                await self.client.release_savepoint()
+                self.client._rollback_event_marker(self._marker)
+            self._marker = None
 
 
 class PoolConnectionWrapper(Generic[T_conn]):

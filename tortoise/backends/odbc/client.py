@@ -193,19 +193,25 @@ class ODBCTransactionWrapper(TransactionalDBClient):
         self._finalized = False
         self._connection._conn.autocommit = False
 
-    async def commit(self) -> None:
+    async def _commit(self) -> None:
         if self._finalized:
             raise TransactionManagementError("Transaction already finalised")
         await self._connection.commit()
         self._finalized = True
         self._connection._conn.autocommit = True
 
-    async def rollback(self) -> None:
+    async def commit(self) -> None:
+        await self._commit_with_events()
+
+    async def _rollback(self) -> None:
         if self._finalized:
             raise TransactionManagementError("Transaction already finalised")
         await self._connection.rollback()
         self._finalized = True
         self._connection._conn.autocommit = True
+
+    async def rollback(self) -> None:
+        await self._rollback_with_events()
 
     async def savepoint(self) -> None:
         pass

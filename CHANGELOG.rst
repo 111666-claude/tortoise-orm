@@ -27,6 +27,7 @@ Changed
 
 Fixed
 ^^^^^
+- Nested transactions now use explicit per-level savepoint boundaries, and ``post_save``/``post_delete`` signals are deferred until the outermost transaction commits (and discarded on rollback), so listeners can no longer observe rolled-back writes. Transaction cleanup is also awaited to completion on task cancellation, preventing open transactions and half-updated state on reused connections.
 - ``DecimalField`` no longer raises ``decimal.InvalidOperation`` for values with more than 28 significant digits. (#2349)
 - fix(expressions): inline subquery parameters when ``params_inline`` is enabled (#2340)
 - Use database column names in reverse foreign-key and one-to-one filters with renamed columns or one-to-one primary keys. (#2338)

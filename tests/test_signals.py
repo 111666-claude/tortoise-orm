@@ -43,8 +43,14 @@ async def signal_post_delete(
 
 
 @pytest_asyncio.fixture
-async def signals_data(db):
-    """Set up test data for signal tests."""
+async def signals_data(db_isolated):
+    """Set up test data for signal tests.
+
+    Uses a fresh isolated database rather than the rollback-based ``db``
+    fixture: post-write signals are only published after the enclosing
+    transaction commits, and ``db`` deliberately rolls its wrapping
+    transaction back at teardown.
+    """
     signal_save = await Signals.create(name="signal_save")
     signal_delete = await Signals.create(name="signal_delete")
 

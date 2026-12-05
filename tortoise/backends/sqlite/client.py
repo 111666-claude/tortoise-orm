@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sqlite3
 from collections.abc import Callable, Coroutine, Sequence
@@ -194,18 +195,34 @@ class SqliteTransactionContext(TransactionContext):
         await self._trxlock.acquire()
         await self.ensure_connection()
         self.token = get_connections().set(self.connection_name, self.connection)
+        self.connection._init_event_queue()
         await self.connection.begin()
         return self.connection
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        try:
+        # Shield the rollback/commit cycle so cancellation of the surrounding
+        # task cannot leave the single shared connection with an open
+        # transaction for the next request. The ContextVar reset and lock
+        # release stay in the caller's context.
+        async def _db_cleanup() -> None:
             if not self.connection._finalized:
                 if exc_type:
                     # Can't rollback a transaction that already failed.
                     if exc_type is not TransactionManagementError:
-                        await self.connection.rollback()
+                        await self.connection._rollback_with_events()
+                    else:
+                        self.connection._discard_deferred_events()
                 else:
-                    await self.connection.commit()
+                    await self.connection._commit_with_events()
+
+        inner = asyncio.ensure_future(_db_cleanup())
+        try:
+            await asyncio.shield(inner)
+        except asyncio.CancelledError:
+            if not inner.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await inner
+            raise
         finally:
             get_connections().reset(self.token)
             self._trxlock.release()
@@ -217,14 +234,19 @@ class SqliteTransactionWrapper(SqliteClient, TransactionalDBClient):
         self.connection_name = connection.connection_name
         self._connection: aiosqlite.Connection = cast(aiosqlite.Connection, connection._connection)
         self._lock = asyncio.Lock()
-        self._savepoint: str | None = None
         self.log = connection.log
         self._finalized = False
         self.fetch_inserted = connection.fetch_inserted
         self._parent = connection
+        # Savepoints are tracked as a stack owned by the outermost wrapper so
+        # that arbitrarily deep nested transactions each get an explicit
+        # savepoint boundary.
+        self._savepoints: list[str] = []
 
     def _in_transaction(self) -> TransactionContext:
-        return NestedTransactionContext(SqliteTransactionWrapper(self))
+        # Reuse the outermost wrapper: nested blocks only add a savepoint on
+        # the same physical transaction, never a second BEGIN.
+        return NestedTransactionContext(self._root_client())
 
     @translate_exceptions
     async def execute_many(self, query: str, values: list[list]) -> None:
@@ -240,36 +262,49 @@ class SqliteTransactionWrapper(SqliteClient, TransactionalDBClient):
         except sqlite3.OperationalError as exc:  # pragma: nocoverage
             raise TransactionManagementError(exc)
 
-    async def rollback(self) -> None:
+    async def _rollback(self) -> None:
         if self._finalized:
             raise TransactionManagementError("Transaction already finalised")
         await self._connection.rollback()
         self._finalized = True
+        self._savepoints.clear()
 
-    async def commit(self) -> None:
+    async def _commit(self) -> None:
         if self._finalized:
             raise TransactionManagementError("Transaction already finalised")
         await self._connection.commit()
         self._finalized = True
+        self._savepoints.clear()
+
+    async def commit(self) -> None:
+        await self._commit_with_events()
+
+    async def rollback(self) -> None:
+        await self._rollback_with_events()
 
     async def savepoint(self) -> None:
-        self._savepoint = _gen_savepoint_name()
-        await self._connection.execute(f"SAVEPOINT {self._savepoint}")
+        if self._finalized:
+            raise TransactionManagementError("Transaction already finalised")
+        savepoint = _gen_savepoint_name()
+        await self._connection.execute(f"SAVEPOINT {savepoint}")
+        self._savepoints.append(savepoint)
 
     async def savepoint_rollback(self) -> None:
         if self._finalized:
             raise TransactionManagementError("Transaction already finalised")
-        if self._savepoint is None:
+        if not self._savepoints:
             raise TransactionManagementError("No savepoint to rollback to")
-        await self._connection.execute(f"ROLLBACK TO {self._savepoint}")
-        self._savepoint = None
+        savepoint = self._savepoints.pop()
+        await self._connection.execute(f"ROLLBACK TO {savepoint}")
+        await self._connection.execute(f"RELEASE {savepoint}")
 
     async def release_savepoint(self) -> None:
         if self._finalized:
             raise TransactionManagementError("Transaction already finalised")
-        if self._savepoint is None:
-            raise TransactionManagementError("No savepoint to rollback to")
-        await self._connection.execute(f"RELEASE {self._savepoint}")
+        if not self._savepoints:
+            raise TransactionManagementError("No savepoint to release")
+        savepoint = self._savepoints.pop()
+        await self._connection.execute(f"RELEASE {savepoint}")
 
 
 def _gen_savepoint_name(_c=count()) -> str:

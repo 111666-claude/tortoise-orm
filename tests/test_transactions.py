@@ -409,7 +409,7 @@ async def test_rollback_raising_exception(db_isolated):
     conn = connections.get("models")
     with pytest.raises(ValueError, match="rollback"):
         async with conn._in_transaction() as tx_conn:
-            tx_conn.rollback = Mock(side_effect=ValueError("rollback"))
+            tx_conn._rollback = Mock(side_effect=ValueError("rollback"))
             raise ValueError("initial exception")
 
     assert connections.get("models") == conn
@@ -422,6 +422,6 @@ async def test_commit_raising_exception(db_isolated):
     conn = connections.get("models")
     with pytest.raises(ValueError, match="commit"):
         async with conn._in_transaction() as tx_conn:
-            tx_conn.commit = Mock(side_effect=ValueError("commit"))
+            tx_conn._commit = Mock(side_effect=ValueError("commit"))
 
     assert connections.get("models") == conn

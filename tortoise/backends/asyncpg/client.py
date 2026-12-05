@@ -194,7 +194,7 @@ class TransactionWrapper(AsyncpgDBClient, TransactionalDBClient):
     async def savepoint(self) -> None:
         return await self.begin()
 
-    async def commit(self) -> None:
+    async def _commit(self) -> None:
         if not self.transaction:
             raise TransactionManagementError("Transaction is in invalid state")
         if self._finalized:
@@ -202,10 +202,15 @@ class TransactionWrapper(AsyncpgDBClient, TransactionalDBClient):
         await self.transaction.commit()
         self._finalized = True
 
-    async def release_savepoint(self) -> None:
-        return await self.commit()
+    async def commit(self) -> None:
+        await self._commit_with_events()
 
-    async def rollback(self) -> None:
+    async def release_savepoint(self) -> None:
+        # Physical savepoint release only; deferred events are settled by the
+        # root transaction's commit, not by nested levels.
+        return await self._commit()
+
+    async def _rollback(self) -> None:
         if not self.transaction:
             raise TransactionManagementError("Transaction is in invalid state")
         if self._finalized:
@@ -213,5 +218,10 @@ class TransactionWrapper(AsyncpgDBClient, TransactionalDBClient):
         await self.transaction.rollback()
         self._finalized = True
 
+    async def rollback(self) -> None:
+        await self._rollback_with_events()
+
     async def savepoint_rollback(self) -> None:
-        await self.rollback()
+        # Physical savepoint rollback only; the nested context truncates the
+        # deferred events belonging to this savepoint via its marker.
+        await self._rollback()

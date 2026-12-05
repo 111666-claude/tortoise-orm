@@ -91,33 +91,37 @@ def _gen_savepoint_name(_c=count()) -> str:
 class TransactionWrapper(ODBCTransactionWrapper, MSSQLClient):
     def __init__(self, connection: ODBCClient) -> None:
         super().__init__(connection)
-        self._savepoint: str | None = None
+        # Stack of savepoint names, owned by the outermost wrapper, so every
+        # nested transaction level gets an explicit savepoint boundary.
+        self._savepoints: list[str] = []
 
     def _in_transaction(self) -> TransactionContext:
-        return NestedTransactionContext(TransactionWrapper(self))
+        # Reuse the outermost wrapper instead of wrapping the wrapper again.
+        return NestedTransactionContext(self._root_client())
 
     async def begin(self) -> None:
         await self._connection.execute("BEGIN TRANSACTION")
         await super().begin()
 
     async def savepoint(self) -> None:
-        self._savepoint = _gen_savepoint_name()
-        await self._connection.execute(f"SAVE TRANSACTION {self._savepoint}")
+        if self._finalized:
+            raise TransactionManagementError("Transaction already finalised")
+        savepoint = _gen_savepoint_name()
+        await self._connection.execute(f"SAVE TRANSACTION {savepoint}")
+        self._savepoints.append(savepoint)
 
     async def savepoint_rollback(self) -> None:
         if self._finalized:
             raise TransactionManagementError("Transaction already finalised")
-        if self._savepoint is None:
+        if not self._savepoints:
             raise TransactionManagementError("No savepoint to rollback to")
-        await self._connection.execute(f"ROLLBACK TRANSACTION {self._savepoint}")
-        self._savepoint = None
-        self._finalized = True
+        savepoint = self._savepoints.pop()
+        await self._connection.execute(f"ROLLBACK TRANSACTION {savepoint}")
 
     async def release_savepoint(self) -> None:
-        # MSSQL does not support releasing savepoints, so no action
+        # MSSQL does not support releasing savepoints, so only pop the bookkeeping.
         if self._finalized:
             raise TransactionManagementError("Transaction already finalised")
-        if self._savepoint is None:
-            raise TransactionManagementError("No savepoint to rollback to")
-        self._savepoint = None
-        self._finalized = True
+        if not self._savepoints:
+            raise TransactionManagementError("No savepoint to release")
+        self._savepoints.pop()
