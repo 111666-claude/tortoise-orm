@@ -17,6 +17,7 @@ Added
 - SQLite now persists ``TimeField`` values as ISO-8601 times. (#2297)
 - Accept libpq style multi-host PostgreSQL URLs such as ``postgres://user:pass@host1:5432,host2:5433/db`` for ``asyncpg`` and ``psycopg``; ``asyncpg`` used to fail resolving ``host1,host2`` as one name, and ``psycopg`` now also reads ``target_session_attrs``. (#2387)
 - Typed ``**kwargs`` on field constructors via PEP 692 (``Unpack[TypedDict]``), so IDEs and type checkers can autocomplete and validate common field arguments (This only affects type-hint checking results without affecting runtime behavior). (#2256)
+- Transactional bulk writes via ``tortoise.batch.bulk_save`` / ``Model.bulk_save_rows()``: one transaction with per-row savepoints, a single ``BatchResult`` summary carrying stable row locators, ``pre_bulk_save``/``post_bulk_save`` signals fired only around the commit, bounded memory through ``max_rows``, and idempotency-key based duplicate/cancellation handling (``abort_bulk``, ``iter_bulk_save``). Single-row ``save()``, queryset ``update()`` and the existing ``bulk_create()``/``bulk_update()`` APIs are unchanged.
 
 Changed
 ^^^^^

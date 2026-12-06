@@ -20,6 +20,7 @@ Reference
    connections
    exceptions
    signals
+   batch
    migration
    validators
    logging

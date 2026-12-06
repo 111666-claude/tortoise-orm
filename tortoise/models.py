@@ -11,6 +11,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, TypeVar, cast
 from pypika_tortoise import Order, Query, Table
 
 from tortoise.backends.base.client import BaseDBAsyncClient
+from tortoise.batch import (
+    DEFAULT_MAX_ROWS,
+    abort_bulk,
+    bulk_save,
+    is_bulk_save_active,
+)
 from tortoise.connection import get_connection
 from tortoise.exceptions import (
     ConfigurationError,
@@ -54,6 +60,8 @@ from tortoise.transactions import in_transaction
 
 if TYPE_CHECKING:
     import sys
+
+    from tortoise.batch import BatchResult, BatchStore
 
     if sys.version_info >= (3, 11):
         from typing import Self
@@ -741,6 +749,8 @@ class Model(metaclass=ModelMeta):
         Signals.post_save: {},
         Signals.pre_delete: {},
         Signals.post_delete: {},
+        Signals.pre_bulk_save: {},
+        Signals.post_bulk_save: {},
     }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -1115,6 +1125,11 @@ class Model(metaclass=ModelMeta):
             self._await_when_save = {}
 
     async def _wait_for_listeners(self, signal: Signals, *listener_args) -> None:
+        # Inside a bulk_save() transaction the per-row save signals are
+        # suppressed; the batch-level pre_bulk_save/post_bulk_save summary
+        # signals are dispatched by tortoise.batch instead.
+        if signal in (Signals.pre_save, Signals.post_save) and is_bulk_save_active():
+            return
         cls_listeners = self._listeners.get(signal, {}).get(self.__class__, [])
         listeners = [listener(self.__class__, self, *listener_args) for listener in cls_listeners]
         await asyncio.gather(*listeners)
@@ -1513,6 +1528,68 @@ class Model(metaclass=ModelMeta):
         return cls._db_queryset(using_db, for_write=True).bulk_create(
             objects, batch_size, ignore_conflicts, update_fields, on_conflict
         )
+
+    @classmethod
+    async def bulk_save_rows(
+        cls: type[Self],
+        objects: Iterable[Self],
+        *,
+        batch_size: int | None = None,
+        max_rows: int = DEFAULT_MAX_ROWS,
+        idempotency_key: str | None = None,
+        store: BatchStore | None = None,
+        using_db: BaseDBAsyncClient | None = None,
+        cancel: bool = False,
+    ) -> BatchResult:
+        """
+        Transactional bulk create/update with a single summary result.
+
+        All rows are written inside one transaction with per-row savepoints:
+        failed rows are reverted and reported with a stable locator instead of
+        leaving committed siblings, per-row ``pre_save``/``post_save`` signals
+        are replaced by one ``pre_bulk_save``/``post_bulk_save`` pair (the
+        completion signal fires only after the commit), and an optional
+        ``idempotency_key`` makes retries return the stored result instead of
+        writing twice. See :func:`tortoise.batch.bulk_save` for the full
+        semantics.
+
+        :param objects: Model instances to create or update.
+        :param batch_size: Streaming chunk size; all chunks share one transaction.
+        :param max_rows: Maximum accepted number of rows, bounds memory usage.
+        :param idempotency_key: Optional key guarding against duplicate submissions.
+        :param store: Custom :class:`~tortoise.batch.BatchStore` for idempotency records.
+        :param using_db: Specific DB connection to use instead of default bound.
+        :param cancel: When ``True``, roll everything back and return a
+            cancelled result without writing any row.
+        :raises BatchSizeError: If more than ``max_rows`` instances are supplied.
+        """
+        return await bulk_save(
+            cls,
+            objects,
+            batch_size=batch_size,
+            max_rows=max_rows,
+            idempotency_key=idempotency_key,
+            store=store,
+            using_db=using_db,
+            cancel=cancel,
+        )
+
+    @classmethod
+    async def abort_bulk(
+        cls: type[Self],
+        idempotency_key: str,
+        *,
+        store: BatchStore | None = None,
+    ) -> BatchResult:
+        """
+        Cancel a not-yet-committed bulk operation identified by ``idempotency_key``.
+
+        A terminal result already stored under the key is returned unchanged
+        (cancellation can never undo a commit). Otherwise a cancelled result is
+        recorded so any later retry with the same key becomes a duplicate
+        no-op. See :func:`tortoise.batch.abort_bulk`.
+        """
+        return await abort_bulk(cls, idempotency_key, store=store)
 
     @classmethod
     def first(cls, using_db: BaseDBAsyncClient | None = None) -> QuerySetSingle[Self | None]:
