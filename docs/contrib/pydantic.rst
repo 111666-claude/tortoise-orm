@@ -713,3 +713,119 @@ Model classes
 
 .. automodule:: tortoise.contrib.pydantic.base
     :members:
+
+Versioned contracts
+===================
+
+``pydantic_model_creator`` produces the ORM-facing serialisation shape.  For
+external API contracts that evolve over time Tortoise additionally ships a
+versioned contract layer in
+:mod:`tortoise.contrib.pydantic.contract`.  A :class:`~tortoise.contrib.pydantic.contract.FieldSpec`
+is the single field description used by all three stages:
+
+* generation -- :meth:`ContractSpec.create_pydantic_model
+  <tortoise.contrib.pydantic.contract.ContractSpec.create_pydantic_model>`
+  builds the Pydantic model from the specs;
+* validation -- :meth:`ContractSpec.validate
+  <tortoise.contrib.pydantic.contract.ContractSpec.validate>` validates
+  payloads and returns path-aware errors;
+* serialisation -- :meth:`ContractSpec.dump
+  <tortoise.contrib.pydantic.contract.ContractSpec.dump>` /
+  :meth:`~tortoise.contrib.pydantic.contract.ContractSpec.dump_json` use the
+  same specs and aliases.
+
+Relation fields accept a related primary key, a nested object or ``null`` (when
+nullable), so the ORM and the wire contract never disagree about the type.
+Absent keys and explicit ``null`` are reported separately through
+:class:`~tortoise.contrib.pydantic.contract.Presence`:
+
+.. code-block:: py3
+
+    from tortoise.contrib.pydantic import ContractSpec, Presence
+
+    contract = ContractSpec.build(Event, version="1", include=("event_id", "name", "tournament"))
+    result = contract.validate({"event_id": 1, "name": "Demo"})
+    assert result.ok
+    assert result.presence["tournament"] is Presence.MISSING
+
+    result = contract.validate({"event_id": 1, "name": "Demo", "tournament": None})
+    assert result.presence["tournament"] is Presence.NULL
+
+Validation failures are converted to
+:class:`~tortoise.contrib.pydantic.contract.ContractValidationError` whose
+errors carry the model field path (including nested relations), for example
+``EventContract_v1.tournament.name``.
+
+Contract versions and legacy aliases
+------------------------------------
+
+Each :class:`~tortoise.contrib.pydantic.contract.ContractSpec` has a version
+and per-field current aliases plus ``legacy_aliases`` that older clients still
+send.  All versions are registered in a
+:class:`~tortoise.contrib.pydantic.contract.ContractRegistry` and stay alive
+during a migration window:
+
+.. code-block:: py3
+
+    from tortoise.contrib.pydantic import ContractManager, ContractVersionSpec
+
+    manager = ContractManager()
+    manager.build_versions(
+        Event,
+        [
+            ContractVersionSpec(version="1", field_aliases={"name": "eventName"}),
+            ContractVersionSpec(
+                version="2",
+                field_aliases={"name": "title"},
+                legacy_aliases={"name": ("eventName",)},
+                supersedes="1",
+            ),
+        ],
+    )
+    manager.set_initial(Event, "1")
+
+    # Old client pinned to v1 keeps using the old alias.
+    manager.validate(Event, {"event_id": 1, "eventName": "Old"}, version="1")
+    # New client uses v2; the v1 alias is still accepted on v2.
+    manager.validate(Event, {"event_id": 1, "title": "New"}, version="2")
+    manager.validate(Event, {"event_id": 1, "eventName": "Legacy"}, version="2")
+
+A client asking for an unknown version gets an explicit, observable
+degradation (:class:`~tortoise.contrib.pydantic.contract.ResolvedContract` with
+``degraded=True`` and a reason) instead of a silent shape mismatch; the
+``RAISE`` policy turns it into
+:class:`~tortoise.contrib.pydantic.contract.UnknownContractVersionError`.
+
+Payload migration and safe degradation
+--------------------------------------
+
+:class:`~tortoise.contrib.pydantic.contract.ContractMigrator` builds a graph of
+version-to-version transforms (including automatic alias-rename migrations
+between two specs).  Transforms that raise
+:class:`~tortoise.contrib.pydantic.contract.ContractMigrationUnsafe` or fail a
+``safe_check`` are not forced through: :meth:`migrate_safe
+<tortoise.contrib.pydantic.contract.ContractMigrator.migrate_safe>` returns a
+degraded :class:`~tortoise.contrib.pydantic.contract.MigrationOutcome` with the
+original payload, and
+:meth:`migrate_many
+<tortoise.contrib.pydantic.contract.ContractMigrator.migrate_many>` aggregates
+a batch report.
+
+Validate-first rollout and runtime rollback
+-------------------------------------------
+
+:class:`~tortoise.contrib.pydantic.contract.RolloutManager` gates the default
+path behind ``stage`` -> ``validate_staging`` (samples plus migration and
+custom checks) -> ``commit``; :meth:`promote
+<tortoise.contrib.pydantic.contract.RolloutManager.promote>` runs the whole
+sequence and never switches the default when validation fails.
+:meth:`rollback <tortoise.contrib.pydantic.contract.RolloutManager.rollback>`
+restores the previous default in-process -- no restart required -- and every
+registered version remains usable, so old clients keep working after a
+rollback.
+
+The module is fully additive: ``pydantic_model_creator`` and the JSON output it
+produces are unchanged.
+
+.. automodule:: tortoise.contrib.pydantic.contract
+    :members:

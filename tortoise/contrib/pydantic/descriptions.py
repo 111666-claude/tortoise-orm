@@ -206,3 +206,19 @@ class PydanticMetaData:
             allow_cycles=_allow_cycles,
             model_config=_model_config,
         )
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy alias for the shared contract field descriptor.
+
+    The versioned-contract module owns :class:`FieldSpec` (the single field
+    description shared by generation, validation and serialisation).  It is
+    exposed here under the ``FieldDescription``/``FieldDescriptor`` vocabulary
+    without importing ``contract`` at module load time, which would create an
+    import cycle because ``contract`` imports :class:`ModelDescription`.
+    """
+    if name in ("FieldDescription", "FieldDescriptor", "ContractField"):
+        from tortoise.contrib.pydantic.contract import FieldSpec
+
+        return FieldSpec
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
